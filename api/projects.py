@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sqlite3
 import uuid
@@ -159,6 +160,50 @@ async def delete_project(
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
     finally:
         conn.close()
+
+
+_picker_lock = asyncio.Lock()
+
+
+def _open_native_folder_dialog(initial_dir: str | None = None) -> str:
+    """Open a native OS folder selection dialog via tkinter and return the chosen path (or '')."""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        root.update()
+        start_dir = (
+            os.path.normpath(os.path.expanduser(initial_dir))
+            if initial_dir and os.path.isdir(os.path.normpath(os.path.expanduser(initial_dir)))
+            else os.path.expanduser("~")
+        )
+        selected = filedialog.askdirectory(title="Select Project Folder", initialdir=start_dir)
+        return os.path.normpath(selected) if selected else ""
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+@app.get(r"/api/projects/pick-directory")
+async def pick_directory(
+    initial_dir: str | None = Query(default=None, description="Optional starting directory"),
+):
+    if _picker_lock.locked():
+        raise HTTPException(status_code=409, detail="Folder picker is already open.")
+    async with _picker_lock:
+        try:
+            selected = await asyncio.to_thread(_open_native_folder_dialog, initial_dir)
+            return {"path": selected, "cancelled": not bool(selected)}
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Could not open folder picker: {e}")
 
 
 # =========================================================

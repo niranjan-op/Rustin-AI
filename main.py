@@ -1,10 +1,11 @@
 import os
+import shutil
 import socket
 import sys
 import threading
 import time
+from pathlib import Path
 
-# Reconfigure stdout/stderr to support UTF-8 (emojis/unicode characters) on Windows
 if sys.platform.startswith("win"):
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -12,146 +13,154 @@ if sys.platform.startswith("win"):
     except AttributeError:
         pass
 
-# Setup logging for debugging
+
 def setup_logging(home_dir):
     try:
         log_file = os.path.join(home_dir, "rustin_ai.log")
         f = open(log_file, "w", encoding="utf-8")
         sys.stdout = f
         sys.stderr = f
-        print("Logging initialized.")
-    except Exception as e:
+    except Exception:
         pass
 
-import webview
-from chainlit.cli import run_chainlit
+
+def get_free_port(preferred_port: int = 8000) -> int:
+    """Find an available local port dynamically, prioritizing preferred_port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", preferred_port))
+            return preferred_port
+        except socket.error:
+            pass
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
-def get_free_port(preferred_port=8000):
-    """Finds an available local port dynamically, prioritizing the preferred port."""
-    # Check if the preferred port is available
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        s.bind(("127.0.0.1", preferred_port))
-        s.close()
-        return preferred_port
-    except socket.error:
-        pass
-
-    # If preferred port is in use, find any other free port
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+def wait_for_port(port: int, host: str = "127.0.0.1", timeout: float = 20.0, interval: float = 0.15) -> bool:
+    """Poll until the given TCP port accepts connections or timeout expires."""
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(interval)
+            if s.connect_ex((host, port)) == 0:
+                return True
+        time.sleep(interval)
+    return False
 
 
-def ensure_ico_format(png_path):
-    """Converts a PNG image to ICO format dynamically for Windows."""
+def ensure_ico_format(png_path: str) -> str:
     if not os.path.exists(png_path):
         return png_path
-        
-    ico_path = png_path.rsplit('.', 1)[0] + '.ico'
+
+    ico_path = png_path.rsplit(".", 1)[0] + ".ico"
     if not os.path.exists(ico_path):
         try:
             from PIL import Image
+
             img = Image.open(png_path)
-            img.save(ico_path, format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (32, 32), (16, 16)])
-            print(f"Generated {ico_path} from {png_path}")
-        except Exception as e:
-            print(f"Failed to convert logo to ICO: {e}")
-            return png_path # fallback to png
-            
+            img.save(ico_path, format="ICO", sizes=[(256, 256), (128, 128), (64, 64), (32, 32), (16, 16)])
+        except Exception:
+            return png_path
     return ico_path
 
 
-def start_chainlit(target_file, port):
-    """Runs the Chainlit server in a background thread."""
+def start_chainlit(target_file: str, port: int) -> None:
+    from chainlit.cli import run_chainlit
     from chainlit.config import config
 
-    # Configure environment variables that run_chainlit reads
     os.environ["CHAINLIT_PORT"] = str(port)
     os.environ["CHAINLIT_HOST"] = "127.0.0.1"
 
-    # Prevent Chainlit from opening a new browser tab automatically
     config.run.headless = True
     config.run.watch = False
 
     run_chainlit(target_file)
 
 
-import shutil
-from pathlib import Path
-
 def setup_persistent_workspace():
-    """Sets up a persistent workspace in the user's home directory."""
-    if not getattr(sys, 'frozen', False):
-        return
-        
+    if not getattr(sys, "frozen", False):
+        return None
+
     home_dir = Path.home() / ".rustin_ai"
     home_dir.mkdir(parents=True, exist_ok=True)
-    
     meipass = Path(sys._MEIPASS)
-    
-    # Assets to copy from the bundled EXE to the persistent workspace
-    assets = ["app.py", "chainlit.md", ".chainlit", "public"]
-    
-    for asset in assets:
+
+    for asset in ("app.py", "chainlit.md", ".chainlit", "public"):
         src = meipass / asset
         dst = home_dir / asset
-        
-        if src.exists():
+        if src.exists() and not dst.exists():
             if src.is_dir():
-                if not dst.exists():
-                    shutil.copytree(src, dst)
+                shutil.copytree(src, dst)
             else:
-                if not dst.exists():
-                    shutil.copy2(src, dst)
-                    
-    # Change current working directory to the persistent workspace
+                shutil.copy2(src, dst)
+
     os.chdir(home_dir)
-    print(f"Working directory set to: {home_dir}")
     return home_dir
 
+
+class DesktopApi:
+    """JS-callable desktop bridge exposed as window.pywebview.api."""
+
+    def __init__(self):
+        # Prefix with '_' so pywebview's inject_pywebview skips traversing the Window graph.
+        self._window = None
+
+    def pick_folder(self) -> str:
+        import webview
+
+        win = self._window or (webview.windows[0] if webview.windows else None)
+        if not win:
+            return ""
+
+        file_dialog = getattr(webview, "FileDialog", None)
+        mode = file_dialog.FOLDER if file_dialog else webview.FOLDER_DIALOG
+        result = win.create_file_dialog(mode)
+        if not result:
+            return ""
+        selected = result[0] if isinstance(result, (list, tuple)) else result
+        return os.path.normpath(str(selected)) if selected else ""
+
+
 if __name__ == "__main__":
+    import webview
+
     home_dir = setup_persistent_workspace()
     if home_dir:
         setup_logging(home_dir)
-    
-    # Define your Chainlit script filename
+
     chainlit_script = "app.py"
     port = get_free_port()
 
-    # 1. Spin up Chainlit in the background
     server_thread = threading.Thread(
         target=start_chainlit, args=(chainlit_script, port), daemon=True
     )
     server_thread.start()
 
-    # 2. Give the Chainlit server a brief moment to spin up and bind
-    time.sleep(10)
+    wait_for_port(port, timeout=25.0, interval=0.15)
 
-    # Determine icon path dynamically
     icon_path = os.path.abspath(os.path.join("public", "logo_dark.png"))
     if sys.platform.startswith("win"):
         icon_path = ensure_ico_format(icon_path)
 
-    # 3. Initialize and boot up the pywebview native GUI window
-    webview.create_window(
+    desktop_api = DesktopApi()
+    window = webview.create_window(
         title="Rustin AI",
         url=f"http://localhost:{port}",
+        js_api=desktop_api,
         width=1000,
         height=750,
         resizable=True,
     )
-    
-    # Force Windows to use the custom icon for the taskbar instead of python.exe default
+    desktop_api._window = window
+
     if sys.platform.startswith("win"):
         try:
             import ctypes
-            myappid = "rustin.ai.coding.agent.1.0"
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
-        except Exception as e:
-            print(f"Failed to set AppUserModelID: {e}")
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("rustin.ai.coding.agent.1.0")
+        except Exception:
+            pass
     webview.start(private_mode=False, icon=icon_path)

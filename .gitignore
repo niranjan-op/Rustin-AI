@@ -1,10 +1,36 @@
 __pycache__/
+*.pyc
 venv/
+.venv/
 node_modules/
 .env
-.model/tasks.md
 .DS_Store
-*.pyc
-.venv/
+
+# Runtime databases, keys, and workspaces
+.files/
+test.db
+test.db-shm
+test.db-wal
 local_rag_db/
+core/tests/local_rag_db/
+.model/
+sandbox/swe_bench_workspaces/
 graphify-out/
+
+# Bundled binaries & build artifacts
+node.exe
+build/
+dist/
+*.spec
+
+# Debug logs & scratch outputs
+router_debug.log
+model_run_log.md
+model_run_log.md.bak
+rustin_ai.log
+out.md
+predictions.jsonl
+debug_settings.txt
+public/welcome_*.txt
+!public/welcome.txt
+public/*-*/*

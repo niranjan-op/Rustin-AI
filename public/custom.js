@@ -282,6 +282,27 @@
     }
   }
 
+  async function pickProjectDirectory(initialDir) {
+    if (
+      window.pywebview &&
+      window.pywebview.api &&
+      typeof window.pywebview.api.pick_folder === "function"
+    ) {
+      const res = await window.pywebview.api.pick_folder();
+      return { path: res || "", cancelled: !res };
+    }
+
+    const query = initialDir ? `?initial_dir=${encodeURIComponent(initialDir)}` : "";
+    const response = await fetch(`/api/projects/pick-directory${query}`, {
+      headers: getAuthHeaders(),
+    });
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData.detail || "Failed to open folder picker");
+    }
+    return await response.json();
+  }
+
   // ==============================================================
   // Render the list view into #project-modal
   // ==============================================================
@@ -354,8 +375,11 @@
           <input type="text" id="pm-input-desc" class="pm-input" required placeholder="A brief description" data-auto="true" />
         </div>
         <div class="pm-form-group">
-          <label>Absolute Path</label>
-          <input type="text" id="pm-input-path" class="pm-input" required placeholder="C:/projects/my-awesome-project" />
+          <label>Project Folder</label>
+          <div class="pm-path-row">
+            <input type="text" id="pm-input-path" class="pm-input" required placeholder="Select a folder or paste path..." />
+            <button type="button" class="pm-btn-browse" id="pm-btn-browse">${ICONS.folderOpen}<span>Browse</span></button>
+          </div>
           <div id="pm-path-error" class="pm-error-msg">Path does not exist on this machine.</div>
         </div>
         <div class="pm-form-group">
@@ -383,6 +407,37 @@
     const descInput = document.getElementById("pm-input-desc");
     const pathInput = document.getElementById("pm-input-path");
     const pathError = document.getElementById("pm-path-error");
+    const browseBtn = document.getElementById("pm-btn-browse");
+
+    browseBtn.addEventListener("click", async () => {
+      const originalHtml = browseBtn.innerHTML;
+      browseBtn.disabled = true;
+      browseBtn.innerHTML = `${ICONS.folderOpen}<span>Opening...</span>`;
+      try {
+        const res = await pickProjectDirectory(pathInput.value.trim());
+        if (res && res.path) {
+          pathInput.value = res.path;
+          pathInput.classList.remove("error");
+          pathError.style.display = "none";
+          if (!nameInput.value.trim()) {
+            const folderName = res.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+            if (folderName) {
+              nameInput.value = folderName;
+              if (descInput.dataset.auto === "true") {
+                descInput.value = folderName;
+              }
+            }
+          }
+        }
+      } catch (err) {
+        console.error("Folder picker error:", err);
+        pathError.textContent = "Could not open folder picker — paste path manually.";
+        pathError.style.display = "block";
+      } finally {
+        browseBtn.disabled = false;
+        browseBtn.innerHTML = originalHtml;
+      }
+    });
 
     nameInput.addEventListener("input", () => {
       if (descInput.dataset.auto === "true") descInput.value = nameInput.value;

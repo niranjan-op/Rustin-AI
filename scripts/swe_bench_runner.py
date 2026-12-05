@@ -48,15 +48,15 @@ def run_swe_bench_instance(instance):
     print(f"Checking out base commit {base_commit}...")
     subprocess.run(["git", "checkout", base_commit], cwd=workspace_dir, check=True)
     
-    # Setup Node sandbox path correctly for headless execution
-    from sandbox import node_sandbox
-    node_sandbox.node_instance.project_path = workspace_dir
+    # Setup sandbox path for headless execution
+    from sandbox.shell import set_active_project_context
+    set_active_project_context(workspace_dir, terminal_access=True, session_id=instance_id)
 
     # 3. Setup Agent State
-    # Note: Using 'projet_path' as it is misspelled in states.py
     initial_state = {
         "messages": [HumanMessage(content=f"Fix this issue:\n\n{problem_statement}")],
         "is_project": True,
+        "project_path": workspace_dir,
         "projet_path": workspace_dir,
         "project_id": instance_id,
         "plan_approved": True, # assume approved so it doesn't wait

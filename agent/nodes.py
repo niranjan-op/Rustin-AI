@@ -1,425 +1,306 @@
+import datetime
 import json
 import os as _os
-import random
 import sqlite3
 import uuid
 
-import chainlit as cl
-from chainlit.context import context
-from langchain_core.messages import AIMessage, HumanMessage
+from pathlib import Path
+import sys
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.prompts import ChatPromptTemplate
 
 from agent.states import AgentState
 from core import models as md
+from core.context_window import trim_for_llm
 from core.prompts import (
+    coding_node_prompt_text,
     memory_extract_llm_prompt,
     orchestrator_llm_prompt,
     orchestrator_project_llm_prompt,
-    welcome_message_prompt,
-    thinking_node_prompt_text,
-    coder_thinking_node_prompt_text,
-    coding_node_prompt_text,
+    planner_node_prompt_text,
+    research_node_prompt_text,
 )
+from sandbox.shell import get_active_project_path, is_terminal_access_enabled, set_active_project_context
 
 _PROJECT_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-
 DB_PATH = _os.path.join(_PROJECT_ROOT, ".files", "test.db")
-WELCOME_TXT_PATH = _os.path.join(_PROJECT_ROOT, "welcome.txt")
-PUBLIC_WELCOME_TXT_PATH = _os.path.join(_PROJECT_ROOT, "public", "welcome.txt")
-NUM_WELCOME_SLOTS = 15
-PRIORITY_FACT_KEYS = {
-    "project",
-    "tech_stack",
-    "architecture",
-    "task",
-    "building",
-    "working",
-}
+MAX_LOG_BYTES = 5 * 1024 * 1024
+
 
 def debug_log_llm(node_name, result, input_messages=None, metadata=None):
+    """Write LLM debug logs only when RUSTIN_DEBUG=1, rotating at 5 MB."""
+    if _os.environ.get("RUSTIN_DEBUG") != "1":
+        return
     out_file = _os.path.join(_PROJECT_ROOT, "model_run_log.md")
     try:
-        import datetime
+        if _os.path.exists(out_file) and _os.path.getsize(out_file) > MAX_LOG_BYTES:
+            bak = out_file + ".bak"
+            if _os.path.exists(bak):
+                _os.remove(bak)
+            _os.replace(out_file, bak)
+
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(out_file, "a", encoding="utf-8") as f:
-            f.write(f"## ⚙️ Node: `{node_name}`\n")
-            f.write(f"**🕒 Time:** {timestamp}\n\n")
+            f.write(f"## Node: `{node_name}` ({timestamp})\n\n")
             if metadata:
-                f.write(f"**📊 Metadata:** {metadata}\n\n")
-                
-            if input_messages:
-                f.write("### 📥 Input Messages\n")
-                try:
-                    for msg in input_messages:
-                        role = getattr(msg, "type", type(msg).__name__)
-                        content = getattr(msg, "content", str(msg))
-                        f.write(f"**[{role.upper()}]**\n```text\n{content}\n```\n\n")
-                except Exception as ex:
-                    f.write(f"```text\nError logging inputs: {ex}\n```\n\n")
-            
-            if hasattr(result, "content"):
-                content = result.content
-                if isinstance(content, list):
-                    content = str(content)
-                if content and content.strip():
-                    f.write("### 📝 Model Output\n")
-                    f.write(f"> {content.replace(chr(10), chr(10) + '> ')}\n\n")
-            elif not hasattr(result, "tool_calls") and not hasattr(result, "content"):
-                f.write("### 📝 Model Output\n")
-                f.write(f"```json\n{result}\n```\n\n")
-                
+                f.write(f"Metadata: {metadata}\n\n")
+            if hasattr(result, "content") and result.content:
+                f.write(f"Output:\n```text\n{result.content}\n```\n\n")
             if hasattr(result, "tool_calls") and result.tool_calls:
-                f.write("### 🛠️ Tool Calls\n")
-                for call in result.tool_calls:
-                    f.write(f"- **{call['name']}**\n")
-                    f.write(f"  ```json\n  {json.dumps(call['args'], indent=2).replace(chr(10), chr(10) + '  ')}\n  ```\n")
-                f.write("\n")
+                f.write(f"Tool Calls: {json.dumps(result.tool_calls, default=str)}\n\n")
             f.write("---\n\n")
-    except Exception as e:
-        print(f"Failed to write to model_run_log.md: {e}")
+    except Exception:
+        pass
 
 
-def _build_personalized_message(fact_key: str, fact_value: str, name: str) -> str:
-    """Build a context-aware check-in message from a single fact."""
-    if any(k in fact_key for k in PRIORITY_FACT_KEYS):
-        return f"Project {fact_value} progress?"
-    elif "language" in fact_key or "skill" in fact_key:
-        return f"Practicing {fact_value}?"
-    elif "goal" in fact_key or "roadmap" in fact_key:
-        return f"Progress on {fact_value}?"
-    elif "interest" in fact_key or "hobby" in fact_key:
-        return f"Exploring {fact_value}?"
-    elif "location" in fact_key or "company" in fact_key:
-        return f"How's {fact_value}?"
-    elif "name" in fact_key:
-        return f"Welcome back, {fact_value}!"
-    else:
-        return f"Any {fact_value} news?"
+def _get_directory_tree(path: str, prefix: str = "", max_depth: int = 4, _depth: int = 0) -> str:
+    if _depth >= max_depth or not path or not _os.path.exists(path):
+        return ""
 
-
-def _get_directory_tree(path, prefix=""):
-    tree = ""
-    if not _os.path.exists(path):
-        return tree
-    
-    ignore_dirs = {".git", "__pycache__", "venv", ".venv", "node_modules", ".files", "build", "dist"}
+    ignore_dirs = {".git", "__pycache__", "venv", ".venv", "node_modules", ".files", "build", "dist", ".model"}
     try:
         entries = sorted(_os.listdir(path))
     except Exception:
-        return tree
-        
+        return ""
+
     entries = [e for e in entries if e not in ignore_dirs]
+    tree = ""
     for i, entry in enumerate(entries):
         is_last = i == len(entries) - 1
-        connector = "└── " if is_last else "├── "
+        connector = "`-- " if is_last else "|-- "
         tree += prefix + connector + entry + "\n"
-        
         full_path = _os.path.join(path, entry)
         if _os.path.isdir(full_path):
-            extension = "    " if is_last else "│   "
-            tree += _get_directory_tree(full_path, prefix=prefix + extension)
+            extension = "    " if is_last else "|   "
+            tree += _get_directory_tree(full_path, prefix=prefix + extension, max_depth=max_depth, _depth=_depth + 1)
     return tree
 
+
+def _resolve_state_project_path(state: AgentState) -> str | None:
+    path = state.get("project_path") or state.get("projet_path") or get_active_project_path()
+    if path and path not in ("undefined", "null", "None") and _os.path.exists(path):
+        return path
+    return None
+
+
+def _load_project_context(state: AgentState) -> dict:
+    """Read project directory tree and .model/ files fresh from project_path."""
+    updates: dict = {}
+    project_path = _resolve_state_project_path(state)
+    if not project_path:
+        return updates
+
+    set_active_project_context(project_path, terminal_access=is_terminal_access_enabled())
+    updates["project_path"] = project_path
+    updates["project_structure"] = _get_directory_tree(project_path)
+
+    model_dir = _os.path.join(project_path, ".model")
+    _os.makedirs(model_dir, exist_ok=True)
+
+    file_map = {
+        "project_memory": "project_memory.md",
+        "pending_tasks": "tasks.md",
+        "project_timeline": "project_timeline.md",
+    }
+    for state_key, filename in file_map.items():
+        fpath = Path(model_dir) / filename
+        if fpath.exists():
+            try:
+                content = fpath.read_text(encoding="utf-8", errors="ignore").strip()
+                if content:
+                    updates[state_key] = content
+            except Exception:
+                pass
+
+    ll_path = Path(model_dir) / "learned_lessons.md"
+    if ll_path.exists():
+        try:
+            ll_content = ll_path.read_text(encoding="utf-8", errors="ignore").strip()
+            if ll_content:
+                updates["project_learned_features"] = [ll_content]
+        except Exception:
+            pass
+
+    return updates
+
+
+def _build_project_context_block(state: AgentState, updates: dict | None = None) -> str:
+    merged = {**state, **(updates or {})}
+    parts = []
+    if merged.get("implementation_plan"):
+        parts.append(f"[IMPLEMENTATION PLAN]:\n{merged['implementation_plan']}")
+    if merged.get("project_structure"):
+        parts.append(f"[PROJECT DIRECTORY STRUCTURE]:\n{merged['project_structure']}")
+    if merged.get("project_memory"):
+        parts.append(f"[PROJECT MEMORY]:\n{merged['project_memory']}")
+    if merged.get("pending_tasks"):
+        parts.append(f"[PENDING TASKS]:\n{merged['pending_tasks']}")
+    if merged.get("project_timeline"):
+        parts.append(f"[PROJECT TIMELINE]:\n{merged['project_timeline']}")
+    if merged.get("project_learned_features"):
+        parts.append(f"[LEARNED LESSONS]:\n{merged['project_learned_features']}")
+    return "\n\n".join(parts)
+
+
 async def thinking_node(state: AgentState):
-    print("\n" + "="*50)
-    print("🧠 [DEBUG] --- ENTERED THINKING NODE ---")
-    print("="*50 + "\n")
-    
-    from langchain_core.prompts import ChatPromptTemplate
-    
-    messages = state.get("messages", [])
-    
-    # Build context injection from .model/ files
-    context_parts = []
-    project_structure = state.get("project_structure", "")
-    if project_structure:
-        context_parts.append(f"[PROJECT DIRECTORY STRUCTURE]:\n{project_structure}")
-    project_memory = state.get("project_memory", "")
-    if project_memory:
-        context_parts.append(f"[PROJECT MEMORY]:\n{project_memory}")
-    pending_tasks = state.get("pending_tasks", "")
-    if pending_tasks:
-        context_parts.append(f"[PENDING TASKS]:\n{pending_tasks}")
-    project_timeline = state.get("project_timeline", "")
-    if project_timeline:
-        context_parts.append(f"[PROJECT TIMELINE]:\n{project_timeline}")
-    learned = state.get("project_learned_features", [])
-    if learned:
-        context_parts.append(f"[LEARNED LESSONS]:\n{learned}")
-    
-    context_block = "\n\n".join(context_parts) if context_parts else ""
-    system_prompt = thinking_node_prompt_text + ("\n\n" + context_block if context_block else "")
-    
-    from langchain_core.messages import SystemMessage
+    """Unified Planner & Spec Node (merges old thinking_node and coder_thinking_node)."""
+    messages = list(state.get("messages", []))
+    ctx_updates = _load_project_context(state)
+    context_block = _build_project_context_block(state, ctx_updates)
+    system_prompt = planner_node_prompt_text + ("\n\n" + context_block if context_block else "")
+
     prompt = ChatPromptTemplate.from_messages([
         SystemMessage(content=system_prompt),
-        ("placeholder", "{messages}")
+        ("placeholder", "{messages}"),
     ])
-    
-    chain = prompt | md.thinking_llm
-    result = await chain.ainvoke({"messages": messages})
+
+    llms = md.get_active_llms()
+    chain = prompt | llms.planner_llm
+    result = await chain.ainvoke({"messages": trim_for_llm(messages)})
     debug_log_llm("thinking_node", result, input_messages=messages)
-    
-    # Only switch to coder_thinking phase when route_to_coder_thinking is called.
-    # Other tool calls (search, read, write_tasks, etc.) loop back to thinking.
+
     target_phase = None
     if hasattr(result, "tool_calls") and result.tool_calls:
         for call in result.tool_calls:
-            if call["name"] == "route_to_coder_thinking":
-                target_phase = "coder_thinking"
+            if call["name"] in ("route_to_coding", "route_to_coder_thinking"):
+                target_phase = "coding"
                 break
             elif call["name"] == "route_to_research":
                 target_phase = "research"
                 break
-                
-    if target_phase:
-        return {"messages": [result], "response": result.content, "current_phase": target_phase}
-    else:
-        return {"messages": [result], "response": result.content}
-
-async def coder_thinking_node(state: AgentState):
-    print("\n" + "="*50)
-    print("🧠 [DEBUG] --- ENTERED CODER THINKING NODE ---")
-    print("="*50 + "\n")
-    
-    from langchain_core.prompts import ChatPromptTemplate
-    
-    messages = list(state.get("messages", []))
-    
-    # Build context injection from .model/ files
-    context_parts = []
-    project_structure = state.get("project_structure", "")
-    if project_structure:
-        context_parts.append(f"[PROJECT DIRECTORY STRUCTURE]:\n{project_structure}")
-    project_memory = state.get("project_memory", "")
-    if project_memory:
-        context_parts.append(f"[PROJECT MEMORY]:\n{project_memory}")
-    pending_tasks = state.get("pending_tasks", "")
-    if pending_tasks:
-        context_parts.append(f"[PENDING TASKS]:\n{pending_tasks}")
-    
-    context_block = "\n\n".join(context_parts) if context_parts else ""
-    system_prompt = coder_thinking_node_prompt_text + ("\n\n" + context_block if context_block else "")
-    
-    from langchain_core.messages import SystemMessage
-    prompt = ChatPromptTemplate.from_messages([
-        SystemMessage(content=system_prompt),
-        ("placeholder", "{messages}")
-    ])
-    
-    chain = prompt | md.coder_thinking_llm
-    result = await chain.ainvoke({"messages": messages})
-    debug_log_llm("coder_thinking_node", result, input_messages=messages)
-    
-    # Check routing
-    target_phase = None
-    if hasattr(result, "tool_calls") and result.tool_calls:
-        for call in result.tool_calls:
-            if call["name"] == "route_to_coding":
-                target_phase = "coding"
-                break
             elif call["name"] == "route_back_to_thinking":
                 target_phase = "thinking"
                 break
-                
-    state_updates = {"messages": [result], "response": result.content, "implementation_plan": result.content}
+
+    out = {
+        **ctx_updates,
+        "messages": [result],
+        "response": result.content,
+    }
+    if result.content:
+        out["implementation_plan"] = result.content
     if target_phase:
-        state_updates["current_phase"] = target_phase
-        
-    return state_updates
+        out["current_phase"] = target_phase
+    return out
+
+
+planner_node = thinking_node
+coder_thinking_node = thinking_node
+
 
 async def coding_node(state: AgentState):
-    print("\n" + "="*50)
-    print("💻 [DEBUG] --- ENTERED CODING NODE ---")
-    print("="*50 + "\n")
-    
-    from langchain_core.prompts import ChatPromptTemplate
-    from langchain_core.messages import SystemMessage
-    
     messages = list(state.get("messages", []))
-    
-    # Build context injection from .model/ files
-    context_parts = []
-    implementation_plan = state.get("implementation_plan", "")
-    if implementation_plan:
-        context_parts.append(f"[IMPLEMENTATION PLAN]:\n{implementation_plan}")
-    project_structure = state.get("project_structure", "")
-    if project_structure:
-        context_parts.append(f"[PROJECT DIRECTORY STRUCTURE]:\n{project_structure}")
-    project_memory = state.get("project_memory", "")
-    if project_memory:
-        context_parts.append(f"[PROJECT MEMORY]:\n{project_memory}")
-    pending_tasks = state.get("pending_tasks", "")
-    if pending_tasks:
-        context_parts.append(f"[PENDING TASKS]:\n{pending_tasks}")
-    
-    context_block = "\n\n".join(context_parts) if context_parts else ""
-    system_prompt = coding_node_prompt_text + ("\n\n" + context_block if context_block else "")
-    
-    # STATUS CHECK + BATCHING NUDGE: When re-invoked after tool results, inject a
-    # dynamic status summary so the model knows exactly what it has already done,
-    # and a firm reminder to batch all remaining independent tools.
-    from langchain_core.messages import ToolMessage as _ToolMessage, AIMessage as _AIMessage
-    
-    # Collect all tool calls that have already been executed (have a corresponding ToolMessage)
-    completed_tools = []
-    for m in messages:
-        if isinstance(m, _ToolMessage):
-            completed_tools.append(m.name or "unknown_tool")
-    
-    has_recent_tool_results = any(
-        isinstance(m, _ToolMessage) for m in messages[-10:]
-    )
-    
+    ctx_updates = _load_project_context(state)
+    context_block = _build_project_context_block(state, ctx_updates)
+
+    # Fold completed-tools status check into the single top SystemMessage
+    completed_tools = [m.name or "unknown_tool" for m in messages if isinstance(m, ToolMessage)]
+    has_recent_tool_results = any(isinstance(m, ToolMessage) for m in messages[-10:])
+
+    status_section = ""
     if has_recent_tool_results:
         completed_summary = ", ".join(completed_tools) if completed_tools else "none yet"
-        batching_nudge = SystemMessage(content=(
-            f"[STATUS CHECK] Tools already executed so far in this task: [{completed_summary}]. "
-            "Review the blueprint/plan from earlier in this conversation. "
-            "Identify which phases/steps are DONE (their tools appear above) and which are REMAINING. "
-            "Then execute ALL remaining independent tools for the next phase in THIS response. "
+        status_section = (
+            f"\n\n[STATUS CHECK] Tools already executed so far in this task: [{completed_summary}]. "
+            "Identify which steps are DONE and execute ALL remaining independent tools for the next phase in THIS response. "
             "Do NOT repeat tools that are already done. "
-            "Do NOT make a response with only 1 tool call - batch everything you can. "
             "If all phases are complete, call write_project_memory + append_project_timeline + write_tasks + git_add_and_commit together, then send a final summary."
-        ))
-        messages.append(batching_nudge)
-    
+        )
+
+    system_prompt = (
+        coding_node_prompt_text
+        + ("\n\n" + context_block if context_block else "")
+        + status_section
+    )
+
     prompt = ChatPromptTemplate.from_messages([
         SystemMessage(content=system_prompt),
-        ("placeholder", "{messages}")
+        ("placeholder", "{messages}"),
     ])
-    
-    chain = prompt | md.coding_llm
-    result = await chain.ainvoke({"messages": messages})
+
+    llms = md.get_active_llms()
+    chain = prompt | llms.coding_llm
+    result = await chain.ainvoke({"messages": trim_for_llm(messages)})
     debug_log_llm("coding_node", result, input_messages=messages)
-    
+
+    tool_calls = getattr(result, "tool_calls", None) or []
     target_phase = None
-    if hasattr(result, "tool_calls") and result.tool_calls:
-        for call in result.tool_calls:
-            if call["name"] == "route_to_coder_thinking":
-                target_phase = "coder_thinking"
-                break
-                
+    for call in tool_calls:
+        if call["name"] in ("route_to_coder_thinking", "route_back_to_thinking"):
+            target_phase = "thinking"
+            break
+
+    # When coding finishes (no tool calls), reset phase to orchestrating so next user message doesn't get stuck in coding
+    if not tool_calls:
+        target_phase = "orchestrating"
+
+    out = {**ctx_updates, "messages": [result], "response": result.content}
     if target_phase:
-        return {"messages": [result], "response": result.content, "current_phase": target_phase}
-    else:
-        return {"messages": [result], "response": result.content}
-
-
-def _seed_welcome_slots(cursor, user_id: str):
-    """Seed the 15 welcome slots from welcome.txt for a new user."""
-    with open(WELCOME_TXT_PATH, "r", encoding="utf-8") as f:
-        lines = [l.strip() for l in f if l.strip()][:NUM_WELCOME_SLOTS]
-    # Pad if welcome.txt has fewer than 15 lines
-    while len(lines) < NUM_WELCOME_SLOTS:
-        lines.append("Welcome back. What shall we work on today?")
-    for slot, msg in enumerate(lines):
-        cursor.execute(
-            "INSERT OR IGNORE INTO welcome_messages (user_id, slot, message, is_personalized) VALUES (?, ?, ?, 0)",
-            (user_id, slot, msg),
-        )
-    cursor.execute(
-        "INSERT OR IGNORE INTO welcome_state (user_id, current_index) VALUES (?, 0)",
-        (user_id,),
-    )
+        out["current_phase"] = target_phase
+    return out
 
 
 async def generate_welcome_tasks(user_id: str) -> str:
-    """
-    Serves a simple static welcome message to save API calls.
-    """
     return "Welcome back. What shall we work on today?"
 
 
-async def update_welcome_slot(
-    user_id: str, fact_key: str, fact_value: str, is_priority: bool = False
-):
-    """
-    Disabled to save API calls.
-    """
-    pass
+def fallback_chat_title(text: str, max_words: int = 6) -> str:
+    """Fast deterministic fallback title from the first words of the user's message."""
+    cleaned = " ".join((text or "").replace("\n", " ").replace("#", "").replace("`", "").split()).strip()
+    if not cleaned:
+        return "New Chat"
+    words = cleaned.split()[:max_words]
+    return " ".join(words)[:60].strip(".,:;!?\"'") or "New Chat"
 
 
-async def fast_llm_node(state: AgentState):
-    print("running fast llm first")
-    chain = fast_llm_prompt | fast_llm
-    user_query = state.get("user_request", "")
-    messages = state.get("messages", [])
-    result = await chain.ainvoke({"user_query": user_query, "messages": messages})
-    debug_log_llm("fast_llm_node", result, input_messages=messages)
-    return {"messages": [result], "response": result.content}
-
-
-async def memory_update_node(state: AgentState):
-    print("Updating_memory...")
-
-    # Get user identifier from Chainlit if available, default to "1"
+def _fetch_user_facts(user_id: str, db_path: str = DB_PATH) -> list[dict]:
+    if not _os.path.exists(db_path):
+        return []
+    conn = sqlite3.connect(db_path, timeout=5.0)
     try:
-        user_id = context.session.user.identifier if context.session.user else "1"
-    except Exception:
-        user_id = "1"
-
-    # Fetch existing facts directly from DB
-    conn = sqlite3.connect(DB_PATH, timeout=10.0)
-    cursor = conn.cursor()
-    try:
+        cursor = conn.cursor()
         cursor.execute(
             "SELECT fact_key, fact_value, category FROM atomic_facts WHERE user_id = ?",
             (user_id,),
         )
-        rows = cursor.fetchall()
-        existing_memories = [
-            {"fact_key": r[0], "fact_value": r[1], "category": r[2]} for r in rows
-        ]
-    except Exception as e:
-        print(f"Error fetching memory: {e}")
-        existing_memories = []
-
-    messages = state.get("messages", [])
-    if not messages:
+        return [{"fact_key": r[0], "fact_value": r[1], "category": r[2]} for r in cursor.fetchall()]
+    except Exception:
+        return []
+    finally:
         conn.close()
-        return state
 
-    # Determine if user is established
-    cursor.execute(
-        "SELECT COUNT(*) FROM steps JOIN threads ON steps.threadId = threads.id WHERE threads.userIdentifier = ? AND steps.type = 'user_message'",
-        (user_id,),
-    )
-    msg_count_row = cursor.fetchone()
-    msg_count = msg_count_row[0] if msg_count_row else 0
-    is_established = msg_count >= 10
 
-    if is_established and len(messages) % 5 != 0:
-        # Throttle memory extraction for established users: only run every 5 messages in this thread
-        print(
-            f"[MEMORY] Skipping fact extraction (throttled). message count: {len(messages)}"
-        )
-        conn.close()
-        return {"learned_features": existing_memories}
+async def extract_and_save_memory_background(user_id: str, messages: list, db_path: str = DB_PATH) -> None:
+    """Background task to extract user profile facts after the reply finishes streaming."""
+    if not messages or not _os.path.exists(db_path):
+        return
 
-    # Get last 5 messages for recent context (including the new user message)
+    existing_memories = _fetch_user_facts(user_id, db_path=db_path)
     recent_messages = messages[-5:]
     chat_context = ""
     for m in recent_messages:
         role = "User" if isinstance(m, HumanMessage) else "AI"
-        chat_context += f"{role}: {m.content}\n\n"
+        content = getattr(m, "content", "")
+        if isinstance(content, str) and content.strip():
+            chat_context += f"{role}: {content[:500]}\n\n"
 
-    # Construct input
+    if not chat_context.strip():
+        return
+
     combined_input = f"Existing memories:\n{existing_memories}\n\nRecent Conversation Context:\n{chat_context}"
-    chain = memory_extract_llm_prompt | md.memory_update_llm
+    llms = md.get_active_llms()
+    chain = memory_extract_llm_prompt | llms.memory_update_llm
 
     try:
-        print(f"[MEMORY] Invoking LLM for fact extraction (user_id={user_id})...")
-        result = await chain.ainvoke(
-            {"memories": [HumanMessage(content=combined_input)]}
-        )
-        debug_log_llm("memory_update_node", result, input_messages=[HumanMessage(content=combined_input)])
-        facts = getattr(result, "facts", [])
-        print(
-            f"[MEMORY] LLM returned {len(facts)} facts: {[(f.fact_key, f.fact_value) for f in facts]}"
-        )
+        result = await chain.ainvoke({"memories": [HumanMessage(content=combined_input)]})
+        debug_log_llm("memory_update_background", result)
+        facts = getattr(result, "facts", []) or []
+        if not facts:
+            return
 
-        # Bulk UPSERT back to database
-        if facts:
+        conn = sqlite3.connect(db_path, timeout=10.0)
+        try:
+            cursor = conn.cursor()
             sql = """
             INSERT INTO atomic_facts (id, user_id, fact_key, fact_value, category)
             VALUES (?, ?, ?, ?, ?)
@@ -428,221 +309,93 @@ async def memory_update_node(state: AgentState):
                 category=excluded.category,
                 last_updated=CURRENT_TIMESTAMP
             """
-            data = [
-                (str(uuid.uuid4()), user_id, f.fact_key, f.fact_value, f.category)
-                for f in facts
-            ]
+            data = [(str(uuid.uuid4()), user_id, f.fact_key, f.fact_value, f.category) for f in facts]
             cursor.executemany(sql, data)
             conn.commit()
-            print(
-                f"[DB WRITE] Memory updated successfully: {cursor.rowcount} rows affected."
-            )
-            print(f"[DB WRITE] Data written: {data}")
-
-            # 1-Fetch Optimization: Instead of re-querying, just update our local list
-            for new_fact in facts:
-                # Check if it exists and update it, else append
-                found = False
-                for existing in existing_memories:
-                    if existing["fact_key"] == new_fact.fact_key:
-                        existing["fact_value"] = new_fact.fact_value
-                        existing["category"] = new_fact.category
-                        found = True
-                        break
-                if not found:
-                    existing_memories.append(
-                        {
-                            "fact_key": new_fact.fact_key,
-                            "fact_value": new_fact.fact_value,
-                            "category": new_fact.category,
-                        }
-                    )
-
-            # Close the connection BEFORE calling update_welcome_slot
-            # so it doesn't hold a write lock that blocks the inner connection
+        finally:
             conn.close()
-            conn = None
+    except Exception:
+        pass
 
-            # Update the welcome slot cycle for each new fact
-            if not is_established:
-                for new_fact in facts:
-                    is_priority = any(
-                        k in new_fact.fact_key for k in PRIORITY_FACT_KEYS
-                    )
-                    print(
-                        f"[MEMORY] Calling update_welcome_slot for fact '{new_fact.fact_key}' (priority={is_priority})..."
-                    )
-                    try:
-                        await update_welcome_slot(
-                            user_id, new_fact.fact_key, new_fact.fact_value, is_priority
-                        )
-                        print(
-                            f"[MEMORY] update_welcome_slot completed for '{new_fact.fact_key}'"
-                        )
-                    except Exception as slot_err:
-                        import traceback
 
-                        print(
-                            f"[MEMORY] update_welcome_slot FAILED for '{new_fact.fact_key}': {slot_err}"
-                        )
-                        traceback.print_exc()
-            else:
-                print(
-                    f"[MEMORY] Skipping update_welcome_slot for {len(facts)} facts because user is established (lazy generation is active)."
-                )
-        else:
-            print("[MEMORY] No new facts extracted by LLM — nothing to update.")
+async def memory_update_node(state: AgentState):
+    """Fast non-blocking pass that loads existing user facts from SQLite (<1ms, 0 LLM calls)."""
+    user_id = "1"
+    if "chainlit" in sys.modules:
+        try:
+            from chainlit.context import context
 
-    except Exception as e:
-        import traceback
+            if context and context.session and context.session.user:
+                user_id = context.session.user.identifier
+        except Exception:
+            pass
 
-        print(f"[MEMORY] FAILED during memory extraction/write: {e}")
-        traceback.print_exc()
+    existing_memories = _fetch_user_facts(user_id)
+    state_updates: dict = {"learned_features": existing_memories}
 
-    if conn:
-        conn.close()
-        
-    state_updates = {"learned_features": existing_memories}
-    
     if state.get("current_phase") == "coding" and state.get("user_request"):
-        state_updates["current_phase"] = "coder_thinking"
-        
+        state_updates["current_phase"] = "thinking"
+
     return state_updates
 
 
 async def orchestrator_llm_node(state: AgentState):
-    print("\n" + "="*50)
-    print("🤖 [DEBUG] --- ENTERED ORCHESTRATOR NODE ---")
-    print("="*50 + "\n")
     is_project = state.get("is_project", False)
     user_profile = state.get("learned_features", [])
     welcome_context = state.get("welcome_context", "")
 
-    # State updates to return
-    state_updates = {}
-
-    # Build injected context messages
+    state_updates: dict = {}
     context_parts = []
-    
-    if is_project:
-        project_path = state.get("projet_path")
-        
-        # --- .model/ Entry Workflow ---
-        if project_path and _os.path.exists(project_path):
-            # Generate directory tree if not already done
-            if not state.get("project_structure"):
-                state_updates["project_structure"] = _get_directory_tree(project_path)
-                state["project_structure"] = state_updates["project_structure"]
-            
-            # Ensure .model/ directory exists
-            model_dir = _os.path.join(project_path, ".model")
-            if not _os.path.exists(model_dir):
-                _os.makedirs(model_dir, exist_ok=True)
-                print("[ORCHESTRATOR] Created .model/ directory")
-            
-            # Read project_memory.md
-            if not state.get("project_memory"):
-                mem_path = _os.path.join(model_dir, "project_memory.md")
-                if _os.path.exists(mem_path):
-                    with open(mem_path, "r", encoding="utf-8") as f:
-                        pm_content = f.read()
-                    if pm_content.strip():
-                        state_updates["project_memory"] = pm_content
-                        state["project_memory"] = pm_content
-                        print(f"[ORCHESTRATOR] Loaded project_memory.md ({len(pm_content)} chars)")
-            
-            # Read tasks.md
-            if not state.get("pending_tasks"):
-                tasks_path = _os.path.join(model_dir, "tasks.md")
-                if _os.path.exists(tasks_path):
-                    with open(tasks_path, "r", encoding="utf-8") as f:
-                        tasks_content = f.read()
-                    if tasks_content.strip():
-                        state_updates["pending_tasks"] = tasks_content
-                        state["pending_tasks"] = tasks_content
-                        print(f"[ORCHESTRATOR] Loaded tasks.md ({len(tasks_content)} chars)")
-            
-            # Read project_timeline.md
-            if not state.get("project_timeline"):
-                tl_path = _os.path.join(model_dir, "project_timeline.md")
-                if _os.path.exists(tl_path):
-                    with open(tl_path, "r", encoding="utf-8") as f:
-                        tl_content = f.read()
-                    if tl_content.strip():
-                        state_updates["project_timeline"] = tl_content
-                        state["project_timeline"] = tl_content
-                        print(f"[ORCHESTRATOR] Loaded project_timeline.md ({len(tl_content)} chars)")
-            
-            # Read learned_lessons.md
-            if not state.get("project_learned_features"):
-                ll_path = _os.path.join(model_dir, "learned_lessons.md")
-                if _os.path.exists(ll_path):
-                    with open(ll_path, "r", encoding="utf-8") as f:
-                        ll_content = f.read()
-                    if ll_content.strip():
-                        state_updates["project_learned_features"] = [ll_content]
-                        state["project_learned_features"] = [ll_content]
-                        print(f"[ORCHESTRATOR] Loaded learned_lessons.md ({len(ll_content)} chars)")
 
-        # --- Build context injection ---
-        if state.get("project_structure"):
-            context_parts.append(f"[PROJECT DIRECTORY STRUCTURE]:\n{state['project_structure']}\n(Use this to understand the current files without needing to run ls)")
-        if state.get("project_memory"):
-            context_parts.append(f"[PROJECT MEMORY]:\n{state['project_memory']}")
-        if state.get("pending_tasks"):
-            context_parts.append(f"[PENDING TASKS - NOTIFY USER]:\n{state['pending_tasks']}\nIMPORTANT: There are pending tasks from a previous session. Immediately notify the user about these before doing anything else.")
-        if state.get("project_timeline"):
-            context_parts.append(f"[PROJECT TIMELINE]:\n{state['project_timeline']}")
-        if state.get("project_learned_features"):
-            context_parts.append(f"[LEARNED LESSONS]:\n{state['project_learned_features']}")
+    if is_project:
+        state_updates = _load_project_context(state)
+        merged = {**state, **state_updates}
+        if merged.get("project_structure"):
+            context_parts.append(
+                f"[PROJECT DIRECTORY STRUCTURE]:\n{merged['project_structure']}\n(Use this to understand the current files without needing to run ls)"
+            )
+        if merged.get("project_memory"):
+            context_parts.append(f"[PROJECT MEMORY]:\n{merged['project_memory']}")
+        if merged.get("pending_tasks"):
+            context_parts.append(
+                f"[PENDING TASKS - NOTIFY USER]:\n{merged['pending_tasks']}\nIMPORTANT: Mention pending tasks from the previous session."
+            )
+        if merged.get("project_timeline"):
+            context_parts.append(f"[PROJECT TIMELINE]:\n{merged['project_timeline']}")
+        if merged.get("project_learned_features"):
+            context_parts.append(f"[LEARNED LESSONS]:\n{merged['project_learned_features']}")
 
     if user_profile:
         context_parts.append(f"[USER PROFILE MEMORIES]:\n{user_profile}")
-    profile_msg = (
-        [HumanMessage(content="[SYSTEM CONTEXT]\n" + "\n\n".join(context_parts))]
-        if context_parts
-        else []
-    )
-    
-    welcome_msg_list = []
-    if welcome_context:
-        welcome_msg_list = [AIMessage(content=welcome_context)]
 
-    # Read terminal_access from Chainlit user session, default to True if not explicitly False
-    terminal_access = True
-    try:
-        settings = cl.user_session.get("settings", {})
-        terminal_access = settings.get("terminal_access", True)
-    except Exception:
-        pass
+    profile_msg = [HumanMessage(content="[SYSTEM CONTEXT]\n" + "\n\n".join(context_parts))] if context_parts else []
+    welcome_msg_list = [AIMessage(content=welcome_context)] if welcome_context else []
 
-    if terminal_access:
-        print("Terminal access is enabled! Running orchestrator agent (access to terminal)")
-        chain = orchestrator_project_llm_prompt | md.orchestrator_project_llm
-        user_query = state.get("user_request", "")
-        messages = state.get("messages", [])
+    terminal_access = is_terminal_access_enabled()
+    if "chainlit" in sys.modules:
+        try:
+            import chainlit as cl
 
-        # Inject the profile message right before the chat history
-        invocation_messages = profile_msg + welcome_msg_list + messages
-        result = await chain.ainvoke(
-            {"user_query": user_query, "messages": invocation_messages}
-        )
+            settings = cl.user_session.get("settings")
+            if isinstance(settings, dict) and "terminal_access" in settings:
+                terminal_access = bool(settings["terminal_access"])
+        except Exception:
+            pass
+
+    llms = md.get_active_llms()
+    user_query = state.get("user_request", "")
+    messages = state.get("messages", [])
+    invocation_messages = trim_for_llm(messages, prefix=profile_msg + welcome_msg_list)
+
+    if is_project and terminal_access:
+        chain = orchestrator_project_llm_prompt | llms.orchestrator_project_llm
+        result = await chain.ainvoke({"user_query": user_query, "messages": invocation_messages})
         debug_log_llm("orchestrator_project_llm_node", result, input_messages=invocation_messages)
-        print(result)
     else:
-        print("Terminal access disabled. Running chat mode.")
-        chain = orchestrator_llm_prompt | md.orchestrator_llm
-        user_query = state.get("user_request", "")
-        messages = state.get("messages", [])
-
-        # Inject the profile message right before the chat history
-        invocation_messages = profile_msg + welcome_msg_list + messages
-        result = await chain.ainvoke(
-            {"user_query": user_query, "messages": invocation_messages}
-        )
+        chain = orchestrator_llm_prompt | llms.orchestrator_llm
+        result = await chain.ainvoke({"user_query": user_query, "messages": invocation_messages})
         debug_log_llm("orchestrator_llm_node", result, input_messages=invocation_messages)
-        print(result)
-        
+
     target_phase = None
     if hasattr(result, "tool_calls") and result.tool_calls:
         for call in result.tool_calls:
@@ -652,46 +405,40 @@ async def orchestrator_llm_node(state: AgentState):
             elif call["name"] == "route_to_research":
                 target_phase = "research"
                 break
-                
+
+    out = {**state_updates, "messages": [result], "response": result.content}
     if target_phase:
-        return {**state_updates, "messages": [result], "response": result.content, "current_phase": target_phase}
-    else:
-        return {**state_updates, "messages": [result], "response": result.content}
+        out["current_phase"] = target_phase
+    return out
+
 
 async def research_node(state: AgentState):
-    print("\n" + "="*50)
-    print("🔬 [DEBUG] --- ENTERED RESEARCH NODE ---")
-    print("="*50 + "\n")
-    
-    from langchain_core.prompts import ChatPromptTemplate
-    from langchain_core.messages import SystemMessage
-    
     messages = list(state.get("messages", []))
-    
+    ctx_updates = _load_project_context(state)
+    merged = {**state, **ctx_updates}
+
     context_parts = []
-    search_results = state.get("search_results", "")
-    if search_results:
-        context_parts.append(f"[SEARCH RESULTS]:\n{search_results}")
-    project_structure = state.get("project_structure", "")
-    if project_structure:
-        context_parts.append(f"[PROJECT DIRECTORY STRUCTURE]:\n{project_structure}")
-    
+    if merged.get("search_results"):
+        context_parts.append(f"[SEARCH RESULTS]:\n{merged['search_results']}")
+    if merged.get("project_structure"):
+        context_parts.append(f"[PROJECT DIRECTORY STRUCTURE]:\n{merged['project_structure']}")
+
     context_block = "\n\n".join(context_parts) if context_parts else ""
-    from core.prompts import research_node_prompt_text
     system_prompt = research_node_prompt_text + ("\n\n" + context_block if context_block else "")
-    
+
     prompt = ChatPromptTemplate.from_messages([
         SystemMessage(content=system_prompt),
-        ("placeholder", "{messages}")
+        ("placeholder", "{messages}"),
     ])
-    
-    chain = prompt | md.research_llm
-    result = await chain.ainvoke({"messages": messages})
+
+    llms = md.get_active_llms()
+    chain = prompt | llms.research_llm
+    result = await chain.ainvoke({"messages": trim_for_llm(messages)})
     debug_log_llm("research_node", result, input_messages=messages)
-    
+
     target_phase = None
-    state_updates = {"messages": [result], "response": result.content}
-    
+    state_updates = {**ctx_updates, "messages": [result], "response": result.content}
+
     if hasattr(result, "tool_calls") and result.tool_calls:
         for call in result.tool_calls:
             if call["name"] == "route_to_orchestrator":
@@ -700,8 +447,8 @@ async def research_node(state: AgentState):
                 if reason:
                     state_updates["search_results"] = reason
                 break
-                
+
     if target_phase:
         state_updates["current_phase"] = target_phase
-        
+
     return state_updates

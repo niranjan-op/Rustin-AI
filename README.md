@@ -8,7 +8,7 @@ Welcome to the **Rustin AI** repository! This is a powerful, locally-hosted AI a
 - **Conversational UI**: Clean, interactive, and responsive web interface powered by Chainlit.
 - **Local AI Execution**: Native integration with Ollama for running open-source LLMs locally, ensuring complete privacy and fast inference.
 - **Graph-Based Reasoning**: Implements LangGraph for complex reasoning loops, tool-use coordination, and state management.
-- **Sandboxed Execution Environment**: Features an integrated local Node.js backend server (`public/server/app.js`) to safely execute terminal commands on behalf of the agent, complete with security validations and path jailing.
+- **Restricted Execution Environment**: Executes terminal commands through an in-process Python runner (`sandbox/shell.py`) with `shell=False` for allowlisted interpreters/package managers, shell-operator rejection, path-checked arguments, interactive user approval for non-allowlisted commands, and dedicated project-jailed file/system tools (`sandbox/fs_ops.py`) with recoverable `.model/trash/` deletion. Also includes an optional **Docker Sandbox** toggle (auto-shown when Docker is installed) that runs commands and scripts inside a hardened container (`--cap-drop=ALL`, `no-new-privileges`, memory/CPU/PID limits, `/workspace`-only bind mount).
 - **Vision Support**: Fully capable of processing image uploads and converting them for Vision-Language Models (VLMs).
 - **Project Isolation**: Maintains separate workspace states and local SQLite chat histories across different threads and development projects.
 - **Native Git Management**: Capable of reading `.gitignore` files, managing git repositories, and generating structured artifacts.
@@ -43,8 +43,9 @@ Rustin-AI/
 │   └── coding_tools.py      # Terminal, file, and Git tools
 │
 ├── sandbox/                 # Execution environments
-│   ├── node_sandbox.py      # Node.js terminal server manager
-│   └── docker_sandbox.py    # Docker-based sandbox (reserved)
+│   ├── shell.py             # Restricted command runner & path jailing
+│   ├── fs_ops.py            # Dedicated jailed file & script tools
+│   └── docker_sandbox.py    # Optional hardened Docker container runner
 │
 ├── services/                # Third-party service wrappers
 │   ├── git_manager.py       # Git operations via dulwich
@@ -62,12 +63,12 @@ Rustin-AI/
 │   ├── test_db.py           # List projects in DB
 │   └── test_users.py        # List users in DB
 │
-├── tests/                   # Manual/automated tests
-│   ├── node_test.py         # Sandbox server smoke test
-│   └── tools_test.py        # Tool function smoke test
+├── tests/                   # Unit & integration tests
+│   ├── test_sandbox.py      # Sandbox path jailing & shell tests
+│   ├── test_safe_ops.py     # Restricted terminal & fs_ops tests
+│   └── test_tools.py        # Tool function tests
 │
-├── public/                  # Static assets & Node server
-│   ├── server/app.js        # Node.js terminal sandbox server
+├── public/                  # Static assets
 │   ├── custom.css           # Chainlit UI overrides
 │   └── custom.js            # Chainlit UI extensions
 │
@@ -83,7 +84,8 @@ Rustin-AI/
 
 To run this project, you will need the following installed on your system:
 - **Python 3.10+**
-- **Node.js** (Required for the terminal sandbox backend)
+- **Node.js** (Optional — only if your projects use Node)
+- **Docker** (Optional — enables strict container-isolated execution via Settings)
 - **Git**
 - **[Ollama](https://ollama.com/)** (Required for local LLM execution)
 
@@ -137,10 +139,14 @@ To start the agent's GUI interface, run the Chainlit server from the root direct
 py main.py
 ```
 
-This will automatically start the backend Node server and open a GUI interface to the Rustin AI Agent.
+This will open a GUI interface to the Rustin AI Agent.
 
 From the interface, you can start a new chat, ask the agent to write code, upload images for vision tasks, and give the agent access to run safe terminal commands by toggling the "Terminal Access" setting!
 
 ## 🛡️ Security
 
-The backend sandbox server (`public/server/app.js`) implements command filtering and path jailing to prevent the agent from accidentally running destructive system commands or traversing directories outside the active project workspace.
+Rustin AI layers dedicated file/system tools (`sandbox/fs_ops.py`) with a restricted command runner (`sandbox/shell.py`):
+- **Path Jailing & Recoverable Delete**: All file tools and path-like command arguments are validated with `resolve_in_project` to prevent traversal or symlink escapes outside the project root, and `delete_path` moves files into `.model/trash/` instead of deleting permanently.
+- **Restricted Terminal**: Allowlisted programs (`python`, `python3`, `py`, `pip`, `pip3`, `node`, `npm`, `npx`) execute directly with `shell=False` and no shell operators (`&&`, `|`, `;`, `>`, `<`). Non-allowlisted commands require explicit user approval in Chainlit (120s timeout), alongside a 36-pattern blocklist.
+- **Optional Docker Sandbox (Strict Mode)**: When Docker is installed, enabling **Use Docker Sandbox (Strict Isolation)** in Settings runs terminal commands and `run_script`/`install_packages` inside a dedicated container mounting only the active project at `/workspace`, with `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, and configurable limits (`RUSTIN_DOCKER_IMAGE`, `RUSTIN_DOCKER_NETWORK`, `RUSTIN_DOCKER_MEMORY`, `RUSTIN_DOCKER_CPUS`, `RUSTIN_DOCKER_PIDS_LIMIT`; set `RUSTIN_DOCKER_NETWORK=none` for air-gapped runs).
+- **Local Mode Limitation**: In non-Docker local mode, allowed interpreters (`python`/`node`) can still execute arbitrary code at the OS level; enable Docker Sandbox mode when strict OS-level containment is needed.

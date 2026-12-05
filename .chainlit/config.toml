@@ -125,14 +125,14 @@ cot = "tool_call"
 
 # Specify a CSS file that can be used to customize the user interface.
 # The CSS file can be served from the public directory or via an external link.
-custom_css = "/public/custom.css?v=25"
+custom_css = "/public/custom.css?v=26"
 
 # Specify additional attributes for a custom CSS file
 # custom_css_attributes = "media=\"print\""
 
 # Specify a JavaScript file that can be used to customize the user interface.
 # The JavaScript file can be served from the public directory.
-custom_js = "/public/custom.js?v=29"
+custom_js = "/public/custom.js?v=30"
 
 # The style of alert boxes. Can be "classic" or "modern".
 alert_style = "modern"

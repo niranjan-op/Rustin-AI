@@ -377,6 +377,46 @@ textarea.pm-input {
   min-height: 80px;
 }
 
+.pm-path-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.pm-path-row .pm-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.pm-btn-browse {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 0 14px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  color: rgba(255, 255, 255, 0.85);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, transform 0.1s;
+}
+
+.pm-btn-browse:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.25);
+  color: #fff;
+}
+
+.pm-btn-browse:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
 .pm-form-actions {
   display: flex;
   justify-content: flex-end;
@@ -679,6 +719,20 @@ html[data-theme="light"] .pm-btn-secondary,
 html[data-theme="light"] .pm-btn-secondary:hover,
 :root:not(.dark) .pm-btn-secondary:hover {
   background: rgba(0,0,0,0.05);
+  color: #000;
+}
+
+html[data-theme="light"] .pm-btn-browse,
+:root:not(.dark) .pm-btn-browse {
+  background: rgba(0, 0, 0, 0.03);
+  border-color: rgba(0, 0, 0, 0.15);
+  color: rgba(0, 0, 0, 0.8);
+}
+
+html[data-theme="light"] .pm-btn-browse:hover:not(:disabled),
+:root:not(.dark) .pm-btn-browse:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.08);
+  border-color: rgba(0, 0, 0, 0.25);
   color: #000;
 }
 
